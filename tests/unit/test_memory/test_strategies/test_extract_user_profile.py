@@ -399,3 +399,244 @@ async def test_partition_lock_keeps_same_owner_in_different_spaces_independent(
             )
     assert len(deps.stores.profile.writes) == 2
     assert all([await deps.stores.profile.read(scope) is not None for scope in scopes])
+
+
+# ── bounded extraction & monotonic watermark ─────────────────────────────
+
+
+async def test_cluster_path_excludes_historical_members_and_keeps_new() -> None:
+    """Only memcells with ``timestamp > last_profile_ts`` are sent to the LLM."""
+    deps = make_deps()
+    scope = _scope()
+    deps.stores.profile.profiles[scope] = Profile(
+        owner_id="u_alice",
+        summary="prior",
+        timestamp=1_700_000_002_000,
+    )
+    deps.stores.cluster.seed(
+        scope,
+        "user_memory",
+        _cluster(
+            cluster_id="cl_user00000001",
+            members=["ep_old1", "ep_old2", "ep_new1", "ep_new2"],
+            last_ts=1_700_000_004_000,
+        ),
+    )
+    for ep_id, mc_id, ts in (
+        ("ep_old1", "mc_old1", 1_700_000_001_000),
+        ("ep_old2", "mc_old2", 1_700_000_002_000),  # equal to last_profile_ts -> excluded
+        ("ep_new1", "mc_new1", 1_700_000_003_000),
+        ("ep_new2", "mc_new2", 1_700_000_004_000),
+    ):
+        deps.indexes.episode.seed(_indexed_episode(scope, ep_id, mc_id))
+        deps.stores.memcell.seed(mc_id, _memcell(mc_id, sender_id="u_alice", ts_ms=ts))
+
+    new_profile = AlgoProfile.model_validate(
+        {"owner_id": "u_alice", "summary": "updated", "timestamp": 1_700_000_004_000}
+    )
+    with patch(_EXTRACTOR) as extractor_cls:
+        extractor_cls.return_value.aextract = AsyncMock(return_value=new_profile)
+        await extract_user_profile(_event(memcell_id="mc_new2"), deps)
+
+    extractor_cls.return_value.aextract.assert_awaited_once()
+    (sent_memcells,) = extractor_cls.return_value.aextract.call_args.args
+    assert [mc.timestamp for mc in sent_memcells] == [
+        1_700_000_003_000,
+        1_700_000_004_000,
+    ]
+
+
+async def test_cluster_path_falls_back_to_trigger_memcell_when_all_historical() -> None:
+    """If every cluster member is <= last_profile_ts, send only the trigger memcell."""
+    deps = make_deps()
+    scope = _scope()
+    deps.stores.profile.profiles[scope] = Profile(
+        owner_id="u_alice",
+        summary="newer",
+        timestamp=1_700_000_010_000,
+    )
+    deps.stores.cluster.seed(
+        scope,
+        "user_memory",
+        _cluster(
+            cluster_id="cl_hist",
+            members=["ep_h1", "ep_h2", "ep_h3"],
+            last_ts=1_700_000_005_000,
+        ),
+    )
+    for ep_id, mc_id, ts in (
+        ("ep_h1", "mc_h1", 1_700_000_001_000),
+        ("ep_h2", "mc_h2", 1_700_000_003_000),
+        ("ep_h3", "mc_h3", 1_700_000_005_000),
+    ):
+        deps.indexes.episode.seed(_indexed_episode(scope, ep_id, mc_id))
+        deps.stores.memcell.seed(mc_id, _memcell(mc_id, sender_id="u_alice", ts_ms=ts))
+
+    returned = AlgoProfile.model_validate(
+        {"owner_id": "u_alice", "summary": "merged", "timestamp": 1_700_000_003_000}
+    )
+    with patch(_EXTRACTOR) as extractor_cls:
+        extractor_cls.return_value.aextract = AsyncMock(return_value=returned)
+        await extract_user_profile(
+            _event(cluster_id="cl_hist", memcell_id="mc_h2"), deps
+        )
+
+    extractor_cls.return_value.aextract.assert_awaited_once()
+    (sent_memcells,) = extractor_cls.return_value.aextract.call_args.args
+    assert [mc.items[0].id for mc in sent_memcells] == ["mc_h2_m1"]
+
+
+async def test_oversized_backlog_is_chunked_by_count_and_char_budget() -> None:
+    """Large backlogs are split sequentially so no LLM call exceeds configured caps."""
+    deps = make_deps()
+    scope = _scope()
+    members = []
+    for i in range(7):
+        ep_id = f"ep_b{i}"
+        mc_id = f"mc_b{i}"
+        ts = 1_700_000_001_000 + i * 1_000
+        members.append(ep_id)
+        deps.indexes.episode.seed(_indexed_episode(scope, ep_id, mc_id))
+        # Large message content (~600 chars each) to also exercise char cap.
+        deps.stores.memcell.seed(
+            mc_id,
+            MemCell(
+                items=[
+                    ChatMessage(
+                        id=f"{mc_id}_m1",
+                        role="user",
+                        content="x" * 600,
+                        timestamp=ts,
+                        sender_id="u_alice",
+                    )
+                ],
+                timestamp=ts,
+            ),
+        )
+    deps.stores.cluster.seed(
+        scope,
+        "user_memory",
+        _cluster(
+            cluster_id="cl_big",
+            members=members,
+            last_ts=1_700_000_007_000,
+        ),
+    )
+
+    seen_batches: list[list[int]] = []
+    seen_old_ts: list[int | None] = []
+
+    async def fake_aextract(batch, *, sender_id, old_profile=None, **_kwargs):
+        seen_batches.append([mc.timestamp for mc in batch])
+        seen_old_ts.append(old_profile.timestamp if old_profile else None)
+        return AlgoProfile.model_validate(
+            {
+                "owner_id": sender_id,
+                "summary": f"after {batch[-1].timestamp}",
+                "timestamp": batch[-1].timestamp,
+            }
+        )
+
+    module = "everos.memory.strategies.extract_user_profile"
+    with (
+        patch(f"{module}.MAX_MEMCELLS_PER_PROFILE_CALL", 3),
+        patch(f"{module}.MAX_PROFILE_PROMPT_CHARS", 1_500),
+        patch(_EXTRACTOR) as extractor_cls,
+    ):
+        extractor_cls.return_value.aextract = fake_aextract
+        await extract_user_profile(_event(cluster_id="cl_big", memcell_id="mc_b6"), deps)
+
+    # Each memcell is ~664 chars -> max 2 per chunk under 1500 char cap -> 4 chunks (2,2,2,1).
+    assert len(seen_batches) == 4
+    assert all(len(batch) <= 3 for batch in seen_batches)
+    assert [ts for batch in seen_batches for ts in batch] == [
+        1_700_000_001_000 + i * 1_000 for i in range(7)
+    ]
+    # First call is INIT (None); subsequent calls chain the previous chunk's profile.
+    assert seen_old_ts[0] is None
+    assert seen_old_ts[1:] == [b[-1] for b in seen_batches[:-1]]
+    assert deps.stores.profile.profiles[scope].timestamp == 1_700_000_007_000
+
+
+async def test_single_oversized_memcell_makes_forward_progress() -> None:
+    """A single memcell larger than MAX_PROFILE_PROMPT_CHARS still runs once."""
+    deps = make_deps()
+    scope = _scope()
+    deps.stores.cluster.seed(
+        scope,
+        "user_memory",
+        _cluster(
+            cluster_id="cl_huge",
+            members=["ep_huge"],
+            last_ts=1_700_000_001_000,
+        ),
+    )
+    deps.indexes.episode.seed(_indexed_episode(scope, "ep_huge", "mc_huge"))
+    deps.stores.memcell.seed(
+        "mc_huge",
+        MemCell(
+            items=[
+                ChatMessage(
+                    id="mc_huge_m1",
+                    role="user",
+                    content="y" * 5_000,
+                    timestamp=1_700_000_001_000,
+                    sender_id="u_alice",
+                )
+            ],
+            timestamp=1_700_000_001_000,
+        ),
+    )
+
+    module = "everos.memory.strategies.extract_user_profile"
+    returned = AlgoProfile.model_validate(
+        {"owner_id": "u_alice", "summary": "ok", "timestamp": 1_700_000_001_000}
+    )
+    with (
+        patch(f"{module}.MAX_PROFILE_PROMPT_CHARS", 100),
+        patch(_EXTRACTOR) as extractor_cls,
+    ):
+        extractor_cls.return_value.aextract = AsyncMock(return_value=returned)
+        await extract_user_profile(
+            _event(cluster_id="cl_huge", memcell_id="mc_huge"), deps
+        )
+
+    extractor_cls.return_value.aextract.assert_awaited_once()
+    assert deps.stores.profile.profiles[scope].timestamp == 1_700_000_001_000
+
+
+async def test_out_of_order_cluster_cannot_rewind_profile_timestamp() -> None:
+    """Persisted profile timestamp is monotonic: max(last_profile_ts, new_ts)."""
+    deps = make_deps()
+    scope = _scope()
+    existing_ts = 1_795_765_447_650
+    older_ts = 1_795_761_868_760
+    deps.stores.profile.profiles[scope] = Profile(
+        owner_id="u_alice",
+        summary="current",
+        timestamp=existing_ts,
+    )
+    _seed(
+        deps,
+        scope,
+        cluster_id="cl_older",
+        entry_id="ep_older",
+        memcell_id="mc_older",
+        last_ts=older_ts,
+    )
+    older_profile = AlgoProfile.model_validate(
+        {
+            "owner_id": "u_alice",
+            "summary": "updated with historical fact",
+            "timestamp": older_ts,
+        }
+    )
+    with patch(_EXTRACTOR) as extractor_cls:
+        extractor_cls.return_value.aextract = AsyncMock(return_value=older_profile)
+        await extract_user_profile(
+            _event(cluster_id="cl_older", memcell_id="mc_older"), deps
+        )
+
+    stored = deps.stores.profile.profiles[scope]
+    assert stored.summary == "updated with historical fact"
+    assert stored.timestamp == existing_ts
