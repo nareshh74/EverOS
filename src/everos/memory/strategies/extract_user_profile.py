@@ -45,6 +45,7 @@ profile in a follow-up turn (each cluster gets re-evaluated on every
 
 from __future__ import annotations
 
+from everalgo.types import ChatMessage, MemCell
 from everalgo.user_memory import ProfileExtractor
 
 from everos.core.observability.logging import get_logger
@@ -65,6 +66,14 @@ the storage budget for profile re-extractions becomes a concern."""
 PROFILE_MIN_MEMCELLS = 1
 """Opensource parity: skip when the candidate cluster set holds fewer
 than ``N`` memcells across all selected clusters."""
+
+MAX_MEMCELLS_PER_PROFILE_CALL = 20
+"""Upper bound on memcells sent in a single ``ProfileExtractor.aextract`` call."""
+
+MAX_PROFILE_PROMPT_CHARS = 120_000
+"""Approximate character budget per ``ProfileExtractor.aextract`` call so a
+single prompt stays well below model context limits even when individual
+memcells are large."""
 
 
 def _profile_applies(event: Event, deps: MemoryDeps) -> bool:
@@ -152,17 +161,13 @@ async def _select_via_timestamp(
     always in the candidate set even when its timestamp is not strictly
     fresher than the last profile — this matters for bulk imports where
     every incoming memcell may carry a historical timestamp.
-
-    Order is unstable across runs (the return is a de-duplicated set
-    materialised to a list); the memcells are sorted by timestamp after
-    they are fetched, so this does not destabilise later stages.
     """
-    memcell_ids: set[str] = {event.memcell_id}
+    memcell_ids: list[str] = [event.memcell_id]
     supplement = await deps.indexes.episode.list_after(
         scope, last_profile_ts, parent_type="memcell"
     )
-    memcell_ids.update(row.item.parent_id for row in supplement if row.item.parent_id)
-    return list(memcell_ids)
+    memcell_ids.extend(row.item.parent_id for row in supplement if row.item.parent_id)
+    return list(dict.fromkeys(memcell_ids))
 
 
 def _profile_language(
@@ -177,6 +182,75 @@ def _profile_language(
     if existing is not None and existing.primary_language:
         return existing.primary_language
     return event.language
+
+
+def _estimate_memcell_chars(memcell: MemCell) -> int:
+    """Approximate rendered prompt characters contributed by a single memcell."""
+    total = 0
+    for item in memcell.items:
+        if isinstance(item, ChatMessage) and item.content:
+            # Account for timestamp/speaker prefix rendered by _render_conversation.
+            total += len(item.content) + 64
+    return total
+
+
+def _chunk_memcells(
+    memcells: list[MemCell],
+    *,
+    max_memcells: int | None = None,
+    max_chars: int | None = None,
+) -> list[list[MemCell]]:
+    """Partition chronological memcells into bounded batches for LLM calls.
+
+    Guarantees forward progress: even if a single memcell exceeds ``max_chars``,
+    it is emitted alone as a 1-element chunk rather than looping or dropping it.
+    """
+    if not memcells:
+        return []
+    limit_count = max(
+        1, MAX_MEMCELLS_PER_PROFILE_CALL if max_memcells is None else max_memcells
+    )
+    limit_chars = max(
+        1, MAX_PROFILE_PROMPT_CHARS if max_chars is None else max_chars
+    )
+    chunks: list[list[MemCell]] = []
+    current: list[MemCell] = []
+    current_chars = 0
+    for mc in memcells:
+        mc_chars = _estimate_memcell_chars(mc)
+        if current and (
+            len(current) >= limit_count or current_chars + mc_chars > limit_chars
+        ):
+            chunks.append(current)
+            current = []
+            current_chars = 0
+        current.append(mc)
+        current_chars += mc_chars
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _filter_new_memcells(
+    memcells: list[MemCell],
+    *,
+    last_profile_ts: int,
+    trigger_memcell: MemCell | None,
+) -> list[MemCell]:
+    """Keep only memcells strictly newer than ``last_profile_ts``.
+
+    When all candidate memcells are historical (e.g. a backfilled/out-of-order
+    event firing on an already-newer profile), fall back to only the triggering
+    event's memcell rather than replaying the entire cluster's history.
+    """
+    if last_profile_ts <= 0:
+        return memcells
+    fresh = [mc for mc in memcells if mc.timestamp > last_profile_ts]
+    if fresh:
+        return fresh
+    if trigger_memcell is not None:
+        return [trigger_memcell]
+    return []
 
 
 async def extract_user_profile(
@@ -253,6 +327,7 @@ async def extract_user_profile(
                 event, last_profile_ts, deps, scope
             )
 
+        memcell_ids = list(dict.fromkeys(memcell_ids))
         if len(memcell_ids) < PROFILE_MIN_MEMCELLS:
             logger.info(
                 "profile_extraction_below_min_memcells",
@@ -269,28 +344,61 @@ async def extract_user_profile(
         if not memcells:
             return []
 
-        # Run the LLM extractor — INIT (no prior) or UPDATE (existing).
-        old_profile = profile_mapper.to_algo(existing) if existing else None
-        language = _profile_language(existing, event)
-        extractor = ProfileExtractor(llm=deps.llm)
-        new_profile = await extractor.aextract(
-            memcells,
-            sender_id=event.owner_id,
-            old_profile=old_profile,
-            custom_instructions=deps.instructions.load("profile_extract"),
-            output_language=language,
-        )
+        trigger_memcell: MemCell | None = None
+        if last_profile_ts > 0 and not any(
+            mc.timestamp > last_profile_ts for mc in memcells
+        ):
+            if event.memcell_id in memcell_ids:
+                trigger_rows = await deps.stores.memcell.find_by_ids([event.memcell_id])
+                if trigger_rows:
+                    trigger_memcell = trigger_rows[0]
+            if trigger_memcell is None:
+                trigger_memcell = memcells[-1]
 
-        # Write the fresh profile back to the owner's profile document.
-        await deps.stores.profile.write(
-            scope, profile_mapper.from_algo(new_profile, primary_language=language)
+        memcells = _filter_new_memcells(
+            memcells,
+            last_profile_ts=last_profile_ts,
+            trigger_memcell=trigger_memcell,
         )
+        if not memcells:
+            return []
+
+        # Run the LLM extractor in bounded chronological chunks — INIT (no
+        # prior) or UPDATE (existing). Persist after each chunk with a
+        # monotonic watermark so partial progress is durable and out-of-order
+        # batches can never rewind profile_timestamp_ms backward.
+        old_profile = profile_mapper.to_algo(existing) if existing else None
+        initial_mode = "UPDATE" if old_profile is not None else "INIT"
+        language = _profile_language(existing, event)
+        custom_instructions = deps.instructions.load("profile_extract")
+        extractor = ProfileExtractor(llm=deps.llm)
+        chunks = _chunk_memcells(memcells)
+        current_algo_profile = old_profile
+        watermark_ts = last_profile_ts
+
+        for chunk in chunks:
+            new_profile = await extractor.aextract(
+                chunk,
+                sender_id=event.owner_id,
+                old_profile=current_algo_profile,
+                custom_instructions=custom_instructions,
+                output_language=language,
+            )
+            effective_ts = max(watermark_ts, new_profile.timestamp)
+            if effective_ts != new_profile.timestamp:
+                new_profile = new_profile.model_copy(update={"timestamp": effective_ts})
+            watermark_ts = effective_ts
+            current_algo_profile = new_profile
+            await deps.stores.profile.write(
+                scope, profile_mapper.from_algo(new_profile, primary_language=language)
+            )
     logger.info(
         "user_profile_extracted",
         owner_id=event.owner_id,
         path="cluster" if isinstance(event, ProfileClusterUpdated) else "direct",
         memcell_count=len(memcells),
-        mode="UPDATE" if old_profile is not None else "INIT",
+        chunk_count=len(chunks),
+        mode=initial_mode,
     )
     return []
 
