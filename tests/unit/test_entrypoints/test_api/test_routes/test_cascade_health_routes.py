@@ -11,15 +11,21 @@ returns.
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import unittest.mock as mock
 
+import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from everos import __version__
 from everos.entrypoints.api.routes.health import router as health_router
 from everos.infra.cascade import CascadeHealth, CascadeOrchestrator
+from everos.service.memory import QueueHealth
+from everos.service.ops._health import QueueHealthProbe, health_report
 from tests.fakes import make_application
-from tests.fakes.application import make_ops
+from tests.fakes.application import _ALL_CAPABILITIES, StubAdmin, make_ops
 
 
 def _healthy() -> CascadeHealth:
@@ -78,10 +84,14 @@ def _orch(health: CascadeHealth) -> mock.MagicMock:
     return orch
 
 
-def _client(orch: object | None) -> AsyncClient:
+def _client(
+    orch: object | None, *, queue_health: QueueHealthProbe | None = None
+) -> AsyncClient:
     app = FastAPI()
     app.include_router(health_router)
-    app.state.application = make_application(ops=make_ops(cascade=orch))
+    app.state.application = make_application(
+        ops=make_ops(cascade=orch, queue_health=queue_health)
+    )
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
@@ -156,3 +166,129 @@ async def test_health_probe_exception_stays_200_and_flags_unhealthy() -> None:
     assert body["cascade"]["healthy"] is False
     assert any("probe failed" in r for r in body["cascade"]["reasons"])
     assert any("database is locked" in r for r in body["cascade"]["reasons"])
+
+
+def _healthy_queue() -> QueueHealth:
+    return QueueHealth(
+        healthy=True,
+        reasons=[],
+        loop_alive=True,
+        accepting=True,
+        pending=7,
+        oldest_pending_age_s=1.5,
+        failed=0,
+        loop_restarts=0,
+        last_loop_error_at=None,
+    )
+
+
+@pytest.mark.parametrize("stalled", ["memorize_queue", "cascade", "both"])
+@pytest.mark.parametrize("entrypoint", ["builder", "http"])
+async def test_stalled_readiness_is_bounded_and_degraded(
+    stalled: str, entrypoint: str
+) -> None:
+    cancelled: list[bool] = []
+
+    async def stall() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+
+    orch = _orch(_healthy())
+    queue = mock.AsyncMock(return_value=_healthy_queue())
+    if stalled in ("cascade", "both"):
+        orch.health.side_effect = stall
+    if stalled in ("memorize_queue", "both"):
+        queue.side_effect = stall
+
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    async with asyncio.timeout(3.0):
+        if entrypoint == "builder":
+            report = await health_report(
+                admin=StubAdmin([]),
+                capabilities=_ALL_CAPABILITIES,
+                cascade=orch,
+                queue_health=queue,
+            )
+            assert report.cascade is not None
+            assert report.memorize_queue is not None
+            blocks = {
+                "cascade": dataclasses.asdict(report.cascade),
+                "memorize_queue": report.memorize_queue.model_dump(),
+            }
+        else:
+            async with _client(orch, queue_health=queue) as client:
+                response = await client.get("/health")
+            assert response.status_code == 200
+            blocks = response.json()
+            assert blocks["status"] == "ok"
+
+    assert loop.time() - start < 2.75
+    for name in ("cascade", "memorize_queue"):
+        degraded = stalled in (name, "both")
+        assert blocks[name]["healthy"] is not degraded
+        if degraded:
+            assert any("TimeoutError" in reason for reason in blocks[name]["reasons"])
+        else:
+            assert blocks[name]["reasons"] == []
+    assert len(cancelled) == (2 if stalled == "both" else 1)
+
+
+async def test_healthy_readiness_payload_is_unchanged() -> None:
+    orch = _orch(_healthy())
+    queue = mock.AsyncMock(return_value=_healthy_queue())
+    report = await health_report(
+        admin=StubAdmin([]),
+        capabilities=_ALL_CAPABILITIES,
+        cascade=orch,
+        queue_health=queue,
+    )
+    expected_cascade = {
+        "healthy": True,
+        "reasons": [],
+        "pending": 0,
+        "failed_permanent": 0,
+        "failed_retryable": 0,
+        "drain_consecutive_failures": 0,
+        "unrecoverable_total": 0,
+        "optimize_failure_streak": 0,
+        "prune_stale_seconds": 0.0,
+        "index_rows": {"episode": 1060, "atomic_fact": 4200},
+        "index_emptied": False,
+    }
+    expected_queue = {
+        "healthy": True,
+        "reasons": [],
+        "loop_alive": True,
+        "accepting": True,
+        "pending": 7,
+        "oldest_pending_age_s": 1.5,
+        "failed": 0,
+        "loop_restarts": 0,
+        "last_loop_error_at": None,
+    }
+    expected_providers = {
+        "embed": False,
+        "rerank": True,
+        "multimodal_llm": True,
+        "parser": True,
+    }
+    assert report.cascade is not None
+    assert report.memorize_queue is not None
+    assert dataclasses.asdict(report.cascade) == expected_cascade
+    assert report.memorize_queue.model_dump() == expected_queue
+    assert dataclasses.asdict(report.providers) == expected_providers
+    assert report.disabled_features == []
+    async with _client(orch, queue_health=queue) as client:
+        response = await client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "version": __version__,
+        "capabilities": expected_providers,
+        "disabled_features": [],
+        "cascade": expected_cascade,
+        "memorize_queue": expected_queue,
+    }
