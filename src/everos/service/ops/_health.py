@@ -30,6 +30,7 @@ __all__ = [
     "queue_probe_failed",
 ]
 
+import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING
@@ -47,6 +48,8 @@ if TYPE_CHECKING:
     from everos.infra.cascade import CascadeAdmin, CascadeHealth, CascadeOrchestrator
 
 logger = get_logger("everos.service.ops")
+
+_PROBE_TIMEOUT_SECONDS = 1.0
 
 QueueHealthProbe = Callable[[], Awaitable[QueueHealth | None]]
 
@@ -69,7 +72,9 @@ async def health_report(
     raises (a locked or full SQLite, say) is reported as an unhealthy block
     with the error as its reason instead of propagating: the health endpoint
     is a liveness signal, and turning it into a 500 would get the process
-    restarted, which fixes neither.
+    restarted, which fixes neither. Each SQLite-backed probe has a one-second
+    deadline, keeping their combined readiness budget below a five-second
+    caller timeout.
     """
     providers = ProviderStatus(
         embed=admin.embedding_probed(),
@@ -97,7 +102,9 @@ async def _probe_cascade(
     if cascade is None:
         return None
     try:
-        return cascade_report(await cascade.health())
+        return cascade_report(
+            await asyncio.wait_for(cascade.health(), timeout=_PROBE_TIMEOUT_SECONDS)
+        )
     except Exception as exc:
         logger.warning("cascade_health_probe_failed", error=repr(exc))
         return cascade_probe_failed(exc)
@@ -105,7 +112,7 @@ async def _probe_cascade(
 
 async def _probe_queue(queue_health: QueueHealthProbe) -> QueueHealth | None:
     try:
-        return await queue_health()
+        return await asyncio.wait_for(queue_health(), timeout=_PROBE_TIMEOUT_SECONDS)
     except Exception as exc:
         logger.warning("memorize_queue_health_probe_failed", error=repr(exc))
         return queue_probe_failed(exc)
